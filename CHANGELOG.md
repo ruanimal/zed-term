@@ -6,6 +6,14 @@ changes are omitted unless they affect how users install or use ZedTerm.
 
 ## [Unreleased]
 
+## [1.1.1]
+
+- Added an Open Settings File button in the Settings window.
+- Added a native folder picker for the download directory in file-transfer settings.
+- Validated the download directory before accepting a transfer, saved same-name
+  downloads under distinct names, and cleaned up temporary files after failed saves.
+- Updated `trzsz-rs` to 1.3.1 for stricter validation of incoming file names.
+
 ## [1.1.0]
 
 - Added light, dark, and system appearance modes in Settings → Terminal →
