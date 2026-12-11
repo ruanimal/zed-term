@@ -66,10 +66,12 @@ impl SettingsPage {
         placeholder: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let id = id.into();
         let is_active = self.editing_field.as_ref() == Some(&field);
         let field_for_click = field.clone();
         div()
-            .id(id)
+            .id(id.clone())
+            .debug_selector(|| id.to_string())
             .min_w_48()
             .max_w_96()
             .h_8()
@@ -173,6 +175,33 @@ impl SettingsPage {
                 Label::new(locale.text(message))
                     .size(LabelSize::Small)
                     .color(color),
+            )
+            .into_any_element()
+    }
+
+    fn download_directory_control(
+        &self,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let label = language::text(cx, "choose-download-directory");
+        h_flex()
+            .gap_2()
+            .child(self.text_input(
+                "transfer-download-directory-input",
+                EditableField::DownloadDirectory,
+                directory,
+                "download-directory-placeholder",
+                cx,
+            ))
+            .child(
+                IconButton::new("choose-download-directory", IconName::FolderOpen)
+                    .aria_label(label.clone())
+                    .tooltip(Tooltip::text(label))
+                    .disabled(self.download_directory_picker_open)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.choose_download_directory(window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1284,13 +1313,7 @@ impl Render for SettingsPage {
                     language::current(cx),
                     "download-directory",
                     "download-directory-description",
-                    self.text_input(
-                        "transfer-download-directory-input",
-                        EditableField::DownloadDirectory,
-                        download_directory.clone(),
-                        "download-directory-placeholder",
-                        cx,
-                    ),
+                    self.download_directory_control(download_directory, cx),
                 ))
                 .child(self.toggle_row(
                     cx,

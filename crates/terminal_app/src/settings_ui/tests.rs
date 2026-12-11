@@ -2125,6 +2125,7 @@ fn test_settings_page(shell_form: ShellForm, cx: &mut Context<SettingsPage>) -> 
         next_operation_id: 0,
         pending_write: None,
         close_prompt_open: false,
+        download_directory_picker_open: false,
         save_status: SaveStatus::Idle,
         status_message: None,
         settings_write_request_count: 0,
@@ -2230,6 +2231,98 @@ fn file_transfer_settings_patch_preserves_protocol_options() -> anyhow::Result<(
     assert_eq!(transfer.notification_timeout_secs, Some(0));
     assert_eq!(transfer.max_file_size_mb, Some(512));
     Ok(())
+}
+
+#[gpui::test]
+fn download_directory_picker_updates_the_draft_and_cancel_preserves_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let (page, cx) = cx.add_window_view(|_, cx| clean_test_settings_page(cx));
+    cx.simulate_resize(size(px(640.), px(3_000.)));
+    cx.run_until_parked();
+
+    let picker = cx
+        .debug_bounds("ICON-FolderOpen")
+        .expect("the download directory should have a picker button");
+    cx.simulate_click(picker.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    let directory = paths::temp_dir().join("Received files 下载");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![directory.clone()])
+    });
+    cx.run_until_parked();
+
+    let picker = cx
+        .debug_bounds("ICON-FolderOpen")
+        .expect("the picker should be available after selecting a directory");
+    cx.simulate_click(picker.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+
+    let patch = page.update(cx, |page, _| {
+        assert_eq!(page.dirty_settings, vec![DirtySetting::DownloadDirectory]);
+        assert_eq!(page.settings_write_request_count, 0);
+        captured_save_patch(page)
+    });
+    let mut content = settings::SettingsContent::default();
+    patch.apply(&mut content);
+    assert_eq!(
+        content
+            .terminal
+            .and_then(|terminal| terminal.transfer)
+            .and_then(|transfer| transfer.download_dir)
+            .as_deref(),
+        directory.to_str(),
+    );
+}
+
+#[gpui::test]
+fn download_directory_input_copies_and_pastes_with_platform_shortcuts(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let (page, cx) = cx.add_window_view(|_, cx| clean_test_settings_page(cx));
+    cx.simulate_resize(size(px(640.), px(3_000.)));
+    cx.run_until_parked();
+
+    for (os, modifier) in [
+        (gpui::OperatingSystem::Mac, "cmd"),
+        (gpui::OperatingSystem::Linux, "ctrl"),
+        (gpui::OperatingSystem::Windows, "ctrl"),
+    ] {
+        cx.set_platform_info(gpui::PlatformInfo {
+            os,
+            target: gpui::PlatformTarget::Native,
+        });
+        let input = cx
+            .debug_bounds("transfer-download-directory-input")
+            .expect("the download directory input should be visible");
+        let directory = format!("/tmp/{os:?} downloads/中文 📁");
+        cx.simulate_click(input.center(), gpui::Modifiers::default());
+        cx.write_to_clipboard(ClipboardItem::new_string(directory.clone()));
+        cx.simulate_keystrokes(&format!("{modifier}-a {modifier}-v"));
+        assert_eq!(page.update(cx, |page, _| page.editing_text()), directory);
+
+        cx.write_to_clipboard(ClipboardItem::new_string("previous clipboard".to_string()));
+        cx.simulate_keystrokes(&format!("{modifier}-a {modifier}-c"));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(directory),
+        );
+    }
 }
 
 #[test]

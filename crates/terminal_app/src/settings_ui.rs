@@ -267,6 +267,7 @@ pub struct SettingsPage {
     next_operation_id: u64,
     pending_write: Option<PendingWrite>,
     close_prompt_open: bool,
+    download_directory_picker_open: bool,
     save_status: SaveStatus,
     status_message: Option<String>,
     #[cfg(test)]
@@ -340,6 +341,109 @@ fn ensure_settings_file(path: &Path) -> anyhow::Result<()> {
             Ok(())
         }
         Err(error) => Err(error.error.into()),
+    }
+}
+
+async fn prompt_for_download_directory(
+    cx: &mut gpui::AsyncWindowContext,
+) -> anyhow::Result<Option<PathBuf>> {
+    let options = cx.update(|_, cx| gpui::PathPromptOptions {
+        prompt: Some(language::text(cx, "choose-download-directory")),
+        ..crate::transfer_ui::download_dir_prompt_options()
+    })?;
+
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = cx.update(|window, _| macos::settings_window(window))?? {
+        return macos::choose_download_directory(&parent, &options).await;
+    }
+
+    let receiver = cx.update(|_, cx| cx.prompt_for_paths(options))?;
+    Ok(receiver
+        .await??
+        .and_then(|mut directories| directories.pop()))
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{cell::Cell, path::PathBuf};
+
+    use anyhow::{Context as _, anyhow};
+    use block2::RcBlock;
+    use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
+    use objc2_app_kit::{
+        NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSView, NSWindow,
+    };
+    use objc2_foundation::NSString;
+    use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
+
+    pub(super) fn settings_window(
+        window: &gpui::Window,
+    ) -> anyhow::Result<Option<Retained<NSWindow>>> {
+        let handle = match HasWindowHandle::window_handle(window) {
+            Ok(handle) => handle,
+            Err(HandleError::NotSupported) => return Ok(None),
+            Err(error) => return Err(anyhow!("could not access the settings window: {error}")),
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            anyhow::bail!("the settings window does not have an AppKit handle");
+        };
+        MainThreadMarker::new()
+            .context("the settings window must be accessed on the main thread")?;
+        // The AppKit handle points to the settings window's live NSView for the duration of this borrow.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        Ok(Some(
+            view.window()
+                .context("the settings window is unavailable")?,
+        ))
+    }
+
+    pub(super) async fn choose_download_directory(
+        parent: &NSWindow,
+        options: &gpui::PathPromptOptions,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        // AppKit can return nil even though objc2 0.3's generated openPanel binding is non-null.
+        let panel: Option<Retained<NSOpenPanel>> =
+            unsafe { msg_send![class!(NSOpenPanel), openPanel] };
+        let panel = panel.context("macOS could not create the directory picker")?;
+        panel.setCanChooseFiles(options.files);
+        panel.setCanChooseDirectories(options.directories);
+        panel.setAllowsMultipleSelection(options.multiple);
+        panel.setCanCreateDirectories(true);
+        panel.setResolvesAliases(false);
+        if let Some(prompt) = &options.prompt {
+            panel.setPrompt(Some(&NSString::from_str(prompt.as_str())));
+        }
+
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let sender = Cell::new(Some(sender));
+        let handler = RcBlock::new({
+            let panel = panel.clone();
+            move |response: NSModalResponse| {
+                let Some(sender) = sender.take() else {
+                    return;
+                };
+                let result = if response == NSModalResponseOK {
+                    panel
+                        .URL()
+                        .and_then(|url| url.to_file_path())
+                        .map(Some)
+                        .context("macOS did not return the selected directory")
+                } else if response == NSModalResponseCancel {
+                    Ok(None)
+                } else {
+                    Err(anyhow!("macOS could not display the directory picker"))
+                };
+                // AppKit can call completion before it removes the sheet from the screen.
+                panel.orderOut(None);
+                if sender.send(result).is_err() {
+                    log::debug!("The settings directory picker response was dropped");
+                }
+            }
+        });
+
+        // The floating settings window sits above AppKit's standalone open panel.
+        panel.beginSheetModalForWindow_completionHandler(parent, &handler);
+        receiver.await?
     }
 }
 
@@ -666,6 +770,7 @@ impl SettingsPage {
             next_operation_id: 0,
             pending_write: None,
             close_prompt_open: false,
+            download_directory_picker_open: false,
             save_status: SaveStatus::Idle,
             status_message: None,
             #[cfg(test)]
@@ -1671,6 +1776,73 @@ impl SettingsPage {
             this.update(cx, |this, cx| {
                 this.finish_write(operation_id, result, cx);
             })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn choose_download_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.download_directory_picker_open {
+            return;
+        }
+        self.download_directory_picker_open = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let selection = prompt_for_download_directory(cx).await;
+            let error_message = this.update(cx, |page, cx| {
+                page.download_directory_picker_open = false;
+                cx.notify();
+
+                let directory = match selection {
+                    Ok(directory) => directory,
+                    Err(error) => {
+                        return Some(localized_format!(
+                            language::current(cx),
+                            "transfer-directory-picker-error",
+                            error = error,
+                        ));
+                    }
+                }?;
+                if directory.to_str().is_none() {
+                    return Some(
+                        language::text(cx, "download-directory-invalid-encoding").to_string(),
+                    );
+                }
+                if page.editing_field == Some(EditableField::DownloadDirectory) {
+                    page.clear_active_edit();
+                }
+                let current_directory = page
+                    .draft_settings
+                    .transfer
+                    .as_ref()
+                    .and_then(|transfer| transfer.download_dir.as_ref());
+                if current_directory != Some(&directory) {
+                    page.update_draft(
+                        DirtySetting::DownloadDirectory,
+                        move |settings| {
+                            settings
+                                .transfer
+                                .get_or_insert_with(Default::default)
+                                .download_dir = Some(directory);
+                        },
+                        cx,
+                    );
+                }
+                None
+            })?;
+            if let Some(error_message) = error_message {
+                let prompt = cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &error_message,
+                        None,
+                        &[language::text(cx, "close").as_ref()],
+                        cx,
+                    )
+                })?;
+                prompt.await?;
+            }
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);

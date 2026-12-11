@@ -65,9 +65,11 @@ zmodem2 = { git = "https://codeberg.org/fivetime/zmodem2", rev = "a17df2a824d08e
 zbus = { version = "5.13.2", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSApplication", "NSDockTile", "NSImage", "NSImageView", "NSProgressIndicator"] }
+objc2-app-kit = { workspace = true, features = ["block2", "NSApplication", "NSDockTile", "NSImage", "NSImageView", "NSOpenPanel", "NSPanel", "NSProgressIndicator", "NSSavePanel"] }
+raw-window-handle.workspace = true
 
 [build-dependencies]
 embed-resource = "=3.0.6"

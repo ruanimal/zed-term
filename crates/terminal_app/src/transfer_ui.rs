@@ -112,7 +112,7 @@ pub fn transfer_setup(settings: &TransferSettings) -> Option<TransferSetup> {
 /// never offer files, because a save-file prompt turns the picked path into
 /// the file name and lets a placeholder like "download" become the file
 /// (§7.2).
-fn download_dir_prompt_options() -> gpui::PathPromptOptions {
+pub(crate) fn download_dir_prompt_options() -> gpui::PathPromptOptions {
     gpui::PathPromptOptions {
         files: false,
         directories: true,
