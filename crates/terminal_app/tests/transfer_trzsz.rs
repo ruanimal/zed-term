@@ -346,7 +346,7 @@ fn pump(
                         .download_destination
                         .clone()
                         .expect("test must provide a download destination");
-                    host.set_destination(&destination);
+                    host.set_destination(&destination).unwrap();
                     actions.extend(session.submit(HostEvent::DownloadDir(Some(destination))));
                 }
                 SessionAction::Cancelled => {
@@ -615,7 +615,7 @@ fn oversized_download_chunk_fails_the_session() {
             .iter()
             .any(|action| matches!(action, SessionAction::NeedDownloadDir))
     );
-    host.set_destination(&destination);
+    host.set_destination(&destination).unwrap();
 
     let mut failed = None;
     let mut wire: VecDeque<Vec<u8>> = VecDeque::from(vec![
@@ -1050,7 +1050,7 @@ fn download_interop_with_real_tsz() {
     let mut stdin = child.stdin.take().unwrap();
 
     let host = AppTransferHost::new(None, u64::MAX);
-    host.set_destination(&destination);
+    host.set_destination(&destination).unwrap();
     let mut session = TrzszProvider::default().start_session(&download_offer());
 
     let mut actions: VecDeque<SessionAction> = session.start().into();

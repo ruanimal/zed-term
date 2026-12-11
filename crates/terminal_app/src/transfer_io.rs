@@ -5,10 +5,9 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use tempfile::{NamedTempFile, PathPersistError, TempDir, TempPath};
 use transfer_core::TransferHost;
 
 pub struct AppTransferHost {
@@ -20,18 +19,14 @@ struct HostInner {
     default_download_dir: Option<PathBuf>,
     max_file_size: u64,
     read_file: Option<(File, u64)>,
-    write_file: Option<(File, PathBuf)>,
     destination: Option<PathBuf>,
     staged: Vec<StagedRecord>,
-    /// Temp directory created for a session that opened a file before a
-    /// destination was chosen. Tracked explicitly so cleanup only ever
-    /// removes a directory this host created, never one the user picked.
-    fallback_session_dir: Option<PathBuf>,
+    fallback_session_dir: Option<TempDir>,
 }
 
-/// A staged (uncommitted) download file, kept until commit or discard.
 struct StagedRecord {
-    path: PathBuf,
+    file: Option<File>,
+    path: TempPath,
     local_name: String,
 }
 
@@ -42,7 +37,6 @@ impl AppTransferHost {
                 default_download_dir,
                 max_file_size,
                 read_file: None,
-                write_file: None,
                 destination: None,
                 staged: Vec::new(),
                 fallback_session_dir: None,
@@ -51,8 +45,7 @@ impl AppTransferHost {
     }
 }
 
-/// Linux `NAME_MAX` is 255 bytes and the hidden staging name adds a prefix and
-/// suffix, so a remote name is capped well below it.
+/// Leave room for a disambiguating suffix within the filesystem name limit.
 const MAX_LOCAL_NAME_BYTES: usize = 200;
 
 /// Strip everything dangerous from a remote-supplied file name (§7.2):
@@ -69,7 +62,7 @@ pub fn sanitize_remote_name(remote_name: &str) -> io::Result<String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if base.is_empty() || base == "." || base == ".." {
+    if Path::new(&base).file_name().and_then(|name| name.to_str()) != Some(&base) {
         return Err(io::Error::other(format!(
             "unusable remote file name {remote_name:?}"
         )));
@@ -105,80 +98,19 @@ fn truncate_at_char_boundary(value: &str, budget: usize) -> &str {
     &value[..end]
 }
 
-fn staging_root() -> PathBuf {
-    std::env::temp_dir().join("zedterm-transfer-staging")
+fn create_staging_file(directory: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".zedterm-")
+        .suffix(".part")
+        .tempfile_in(directory)
 }
 
-/// Sequence making hidden staging names unique, so two concurrent downloads
-/// in one process can never share a temporary file.
-static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// Hidden temporary name for staging inside `directory`. Downloads stage in
-/// the directory the user chose: the final rename then stays on one
-/// filesystem and is atomic, and an existing file is never touched until
-/// commit (§7.3).
-fn staging_path_in(directory: &Path, name: &str) -> PathBuf {
-    let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    directory.join(format!(".{name}.{}.{sequence}.part", std::process::id()))
-}
-
-/// The directory a chosen destination writes into: the destination itself
-/// when it is a directory, otherwise its parent (a full path from the save
-/// dialog).
-fn destination_directory(destination: &Path) -> io::Result<PathBuf> {
-    if destination.is_dir() {
-        return Ok(destination.to_path_buf());
+fn validate_download_directory(directory: &Path) -> io::Result<()> {
+    if fs::metadata(directory)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::NotADirectory))
     }
-    destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| io::Error::other("download destination has no directory"))
-}
-
-/// Fallback staging directory for a session that has no destination yet.
-/// The sequence keeps concurrent sessions in one process from sharing a
-/// directory (two downloads landing in the same millisecond otherwise did).
-fn unique_session_dir() -> io::Result<PathBuf> {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let dir = staging_root().join(format!(
-        "session-{millis}-{}-{sequence}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-/// A target path that does not collide with existing files: `name (2)`,
-/// `name (3)`, ... (§7.2 "自动 name (2)" fallback when the dialog did not
-/// already confirm an exact path).
-fn unique_destination(directory: &Path, name: &str) -> PathBuf {
-    let path = directory.join(name);
-    if !path.exists() {
-        return path;
-    }
-    let stem = Path::new(name)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.to_string());
-    let extension = Path::new(name)
-        .extension()
-        .map(|extension| extension.to_string_lossy().into_owned());
-    for counter in 2..1000 {
-        let candidate = match &extension {
-            Some(extension) => format!("{stem} ({counter}).{extension}"),
-            None => format!("{stem} ({counter})"),
-        };
-        let path = directory.join(candidate);
-        if !path.exists() {
-            return path;
-        }
-    }
-    path
 }
 
 impl TransferHost for AppTransferHost {
@@ -218,33 +150,29 @@ impl TransferHost for AppTransferHost {
         if size.is_some_and(|size| size > inner.max_file_size) {
             return Err(io::Error::other("file size limit exceeded"));
         }
-        // Stage next to where the file will land (§3.5). The download
-        // directory is already known here — the session asks for it before
-        // the remote sends any data — so the commit is a same-filesystem
-        // rename. `unique_session_dir` only covers callers that opened a
-        // file before a destination was chosen.
-        let path = match inner.destination.as_deref() {
-            Some(destination) => {
-                let directory = destination_directory(destination)?;
-                fs::create_dir_all(&directory)?;
-                staging_path_in(&directory, &local_name)
-            }
-            None => {
-                let directory = match inner.fallback_session_dir.clone() {
-                    Some(directory) => directory,
-                    None => {
-                        let directory = unique_session_dir()?;
-                        inner.fallback_session_dir = Some(directory.clone());
-                        directory
-                    }
-                };
-                directory.join(&local_name)
-            }
+        if inner
+            .staged
+            .last()
+            .is_some_and(|record| record.file.is_some())
+        {
+            return Err(io::Error::other("a staging file is already open"));
+        }
+        let directory = match (&inner.destination, &inner.fallback_session_dir) {
+            (Some(directory), _) => directory,
+            (None, Some(directory)) => directory.path(),
+            (None, None) => inner
+                .fallback_session_dir
+                .insert(
+                    tempfile::Builder::new()
+                        .prefix("zedterm-transfer-")
+                        .tempdir()?,
+                )
+                .path(),
         };
-        let file = File::create(&path)?;
-        inner.write_file = Some((file, path.clone()));
+        let (file, path) = create_staging_file(directory)?.into_parts();
         inner.staged.push(StagedRecord {
-            path: path.clone(),
+            file: Some(file),
+            path,
             local_name: local_name.clone(),
         });
         Ok(local_name)
@@ -252,22 +180,28 @@ impl TransferHost for AppTransferHost {
 
     fn write_chunk(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut inner = self.inner.lock();
-        let staged = inner
-            .write_file
-            .as_mut()
+        let file = inner
+            .staged
+            .last_mut()
+            .and_then(|record| record.file.as_mut())
             .ok_or_else(|| io::Error::other("no staging file open"))?;
-        staged.0.seek(SeekFrom::Start(offset))?;
-        staged.0.write_all(data)
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(data)
     }
 
     fn close_write(&self) -> io::Result<PathBuf> {
         let mut inner = self.inner.lock();
-        let (file, path) = inner
-            .write_file
-            .take()
+        let record = inner
+            .staged
+            .last_mut()
+            .ok_or_else(|| io::Error::other("no staging file open"))?;
+        let file = record
+            .file
+            .as_ref()
             .ok_or_else(|| io::Error::other("no staging file open"))?;
         file.sync_all()?;
-        Ok(path)
+        record.file = None;
+        Ok(record.path.to_path_buf())
     }
 
     fn request_upload_paths(&self) -> Option<Vec<PathBuf>> {
@@ -280,55 +214,56 @@ impl TransferHost for AppTransferHost {
         None
     }
 
-    fn set_destination(&self, destination: &Path) {
-        self.inner.lock().destination = Some(destination.to_path_buf());
+    fn set_destination(&self, directory: &Path) -> io::Result<()> {
+        validate_download_directory(directory)?;
+        self.inner.lock().destination = Some(directory.to_path_buf());
+        Ok(())
     }
 
     fn commit(&self) -> io::Result<PathBuf> {
         let mut inner = self.inner.lock();
-        let record = inner
-            .staged
-            .pop()
-            .ok_or_else(|| io::Error::other("no staged file to commit"))?;
-
-        let destination = inner
+        let directory = inner
             .destination
             .clone()
             .or_else(|| inner.default_download_dir.clone())
             .ok_or_else(|| io::Error::other("no download destination chosen"))?;
+        validate_download_directory(&directory)?;
 
-        let target = if destination.is_dir() {
-            unique_destination(&destination, &record.local_name)
-        } else {
-            // A full file path from the save dialog: the user already
-            // confirmed overwriting through the dialog.
-            destination
-        };
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        move_into_place(&record.path, &target)?;
-        // A fallback staging directory only served this session; drop it once
-        // its last file has moved out.
-        if inner.fallback_session_dir.as_deref() == record.path.parent()
-            && let Some(directory) = inner.fallback_session_dir.take()
+        if inner
+            .staged
+            .last()
+            .is_some_and(|record| record.file.is_some())
         {
-            remove_dir_if_empty_logged(&directory);
+            return Err(io::Error::other(
+                "staging file must be closed before commit",
+            ));
         }
-        Ok(target)
+        let record = inner
+            .staged
+            .pop()
+            .ok_or_else(|| io::Error::other("no staged file to commit"))?;
+        match commit_staged_file(record.path, &directory, &record.local_name) {
+            Ok(target) => {
+                if inner.staged.is_empty() {
+                    drop(inner.fallback_session_dir.take());
+                }
+                Ok(target)
+            }
+            Err(PathPersistError { error, path }) => {
+                inner.staged.push(StagedRecord { path, ..record });
+                Err(error)
+            }
+        }
     }
 
     fn discard_staged(&self) {
         let mut inner = self.inner.lock();
-        inner.write_file = None;
         inner.read_file = None;
-        let staged = std::mem::take(&mut inner.staged);
-        for record in staged {
-            remove_staging_artifact(&record.path);
+        for record in inner.staged.drain(..) {
+            drop(record.file);
+            remove_staging_file(record.path);
         }
-        if let Some(directory) = inner.fallback_session_dir.take() {
-            remove_dir_if_empty_logged(&directory);
-        }
+        drop(inner.fallback_session_dir.take());
     }
 
     fn reset(&self) {
@@ -339,84 +274,69 @@ impl TransferHost for AppTransferHost {
     }
 }
 
-/// Move a staged file onto its final path.
-///
-/// Staging normally sits in the destination directory, so this is a plain
-/// same-filesystem rename. A session that opened its file before a
-/// destination was chosen staged in temp instead, where the rename fails
-/// with `EXDEV`; the bytes are then copied to a hidden sibling of the target
-/// and renamed within that directory, so the visible path only ever appears
-/// complete (never a truncated file) and that rename stays atomic.
-fn move_into_place(staged: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(staged, target) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            copy_into_place(staged, target).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cannot save to {}: {error}", target.display()),
-                )
-            })
+fn commit_staged_file(
+    staged: TempPath,
+    directory: &Path,
+    local_name: &str,
+) -> Result<PathBuf, PathPersistError> {
+    match persist_staged_file(staged, directory, local_name) {
+        Err(PathPersistError { error, path }) if error.kind() == io::ErrorKind::CrossesDevices => {
+            match copy_into_place(&path, directory, local_name) {
+                Ok(target) => {
+                    remove_staging_file(path);
+                    Ok(target)
+                }
+                Err(error) => Err(PathPersistError { error, path }),
+            }
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
-fn copy_into_place(staged: &Path, target: &Path) -> io::Result<()> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_string());
-    let temporary = staging_path_in(parent, &file_name);
-
-    // `fs::copy` carries the staged file's permission bits, so the result
-    // still has no execute bit (§7.5).
-    let result = fs::copy(staged, &temporary).and_then(|_| fs::rename(&temporary, target));
-    if let Err(error) = &result {
-        remove_file_logged(&temporary);
-        return Err(io::Error::new(error.kind(), error.to_string()));
+fn persist_staged_file(
+    mut staged: TempPath,
+    directory: &Path,
+    local_name: &str,
+) -> Result<PathBuf, PathPersistError> {
+    let name = Path::new(local_name);
+    let stem = name
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(local_name);
+    let extension = name.extension().and_then(|extension| extension.to_str());
+    for counter in 1..1000 {
+        let target = match (counter, extension) {
+            (1, _) => directory.join(name),
+            (_, Some(extension)) => directory.join(format!("{stem} ({counter}).{extension}")),
+            (_, None) => directory.join(format!("{stem} ({counter})")),
+        };
+        match staged.persist_noclobber(&target) {
+            Ok(()) => return Ok(target),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => staged = error.path,
+            Err(error) => return Err(error),
+        }
     }
-    remove_file_logged(staged);
-    Ok(())
+    Err(PathPersistError {
+        error: io::Error::new(io::ErrorKind::AlreadyExists, "no unused download file name"),
+        path: staged,
+    })
 }
 
-fn remove_file_logged(path: &Path) {
-    if let Err(error) = fs::remove_file(path)
+fn copy_into_place(staged: &Path, directory: &Path, local_name: &str) -> io::Result<PathBuf> {
+    // Keep an incomplete cross-device copy hidden until it has been synced.
+    let mut source = File::open(staged)?;
+    let mut temporary = create_staging_file(directory)?;
+    io::copy(&mut source, &mut temporary)?;
+    temporary.as_file().sync_all()?;
+    persist_staged_file(temporary.into_temp_path(), directory, local_name)
+        .map_err(|error| error.error)
+}
+
+fn remove_staging_file(path: TempPath) {
+    if let Err(error) = path.close()
         && error.kind() != io::ErrorKind::NotFound
     {
-        log::warn!("failed to remove {}: {error}", path.display());
-    }
-}
-
-fn remove_staging_artifact(path: &Path) {
-    let result = if path.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
-    if let Err(error) = &result
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        log::warn!("failed to remove staged file {}: {error}", path.display());
-    }
-}
-
-/// Remove the fallback staging directory this host created. Only ever called
-/// with the tracked session directory, so a directory the user picked for
-/// downloads can never be removed here.
-fn remove_dir_if_empty_logged(path: &Path) {
-    match fs::remove_dir(path) {
-        Ok(()) => {}
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-            ) => {}
-        Err(error) => log::warn!(
-            "failed to remove transfer staging dir {}: {error}",
-            path.display()
-        ),
+        log::warn!("failed to remove staging file: {error}");
     }
 }
 
@@ -474,10 +394,12 @@ mod tests {
         fs::create_dir_all(&destination).unwrap();
         // The download directory is known before the remote sends data, so
         // staging lands there under a hidden name (§3.5/§7.3).
-        host.set_destination(&destination);
+        host.set_destination(&destination).unwrap();
         let local_name = host.open_write("report.csv", None).unwrap();
         assert_eq!(local_name, "report.csv");
         host.write_chunk(0, b"column,column2\n1,2\n").unwrap();
+        assert!(host.commit().is_err());
+        assert!(!destination.join("report.csv").exists());
         let staged = host.close_write().unwrap();
         assert_eq!(staged.parent().unwrap(), destination);
         assert!(
@@ -509,10 +431,7 @@ mod tests {
         let host = AppTransferHost::new(None, 1024);
         host.open_write("report.csv", None).unwrap();
         let staged = host.close_write().unwrap();
-        assert!(
-            staged.starts_with(staging_root()),
-            "without a chosen directory the session stages in temp"
-        );
+        assert!(staged.starts_with(std::env::temp_dir()));
         let session_dir = staged.parent().unwrap().to_path_buf();
         host.discard_staged();
         assert!(!staged.exists());
@@ -532,7 +451,7 @@ mod tests {
         let destination = std::env::temp_dir().join("zedterm-transfer-test-remote-name");
         let _ = fs::remove_dir_all(&destination);
         fs::create_dir_all(&destination).unwrap();
-        host.set_destination(&destination);
+        host.set_destination(&destination).unwrap();
 
         host.open_write("install_trzsz.sh", None).unwrap();
         host.write_chunk(0, b"#!/bin/sh\n").unwrap();
@@ -552,7 +471,7 @@ mod tests {
         let _ = fs::remove_dir_all(&destination);
         fs::create_dir_all(&destination).unwrap();
         fs::write(destination.join("KEEP.txt"), b"keep").unwrap();
-        host.set_destination(&destination);
+        host.set_destination(&destination).unwrap();
 
         host.open_write("doomed.bin", None).unwrap();
         host.write_chunk(0, b"data").unwrap();
@@ -566,16 +485,56 @@ mod tests {
     }
 
     #[test]
-    fn unique_destination_appends_counter() {
-        let dir = std::env::temp_dir().join("zedterm-transfer-test-unique");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("a.txt"), b"").unwrap();
-        let first = unique_destination(&dir, "a.txt");
-        let second = unique_destination(&dir, "a.txt");
-        assert_eq!(first, dir.join("a (2).txt"));
-        assert_eq!(second, dir.join("a (2).txt"));
-        assert_eq!(unique_destination(&dir, "b.txt"), dir.join("b.txt"));
-        let _ = fs::remove_dir_all(&dir);
+    fn concurrent_commits_use_distinct_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("report.txt");
+        fs::write(&existing, b"existing").unwrap();
+
+        let first = AppTransferHost::new(None, 1024);
+        let second = AppTransferHost::new(None, 1024);
+        for (host, contents) in [(&first, b"first".as_slice()), (&second, b"second")] {
+            host.set_destination(directory.path()).unwrap();
+            host.open_write("report.txt", None).unwrap();
+            host.write_chunk(0, contents).unwrap();
+            host.close_write().unwrap();
+        }
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| first.commit().unwrap());
+            let second = scope.spawn(|| second.commit().unwrap());
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(fs::read(existing).unwrap(), b"existing");
+        let mut saved = [first, second];
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                directory.path().join("report (2).txt"),
+                directory.path().join("report (3).txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn download_destination_must_be_an_existing_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let regular_file = directory.path().join("note.txt");
+        fs::write(&regular_file, b"existing").unwrap();
+        let host = AppTransferHost::new(None, 1024);
+        assert_eq!(
+            host.set_destination(&regular_file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            host.set_destination(&directory.path().join("missing"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        host.set_destination(directory.path()).unwrap();
     }
 
     #[test]
@@ -588,7 +547,7 @@ mod tests {
             .lock()
             .staged
             .iter()
-            .map(|record| record.path.clone())
+            .map(|record| record.path.to_path_buf())
             .collect();
         assert!(staged.iter().all(|path| path.exists()));
         host.discard_staged();
@@ -603,7 +562,7 @@ mod tests {
         let destination = std::env::temp_dir().join("zedterm-transfer-test-reset");
         let _ = fs::remove_dir_all(&destination);
         fs::create_dir_all(&destination).unwrap();
-        host.set_destination(&destination);
+        host.set_destination(&destination).unwrap();
         host.open_write("stale.bin", None).unwrap();
         let staged = host.close_write().unwrap();
         assert!(staged.exists());
@@ -614,18 +573,34 @@ mod tests {
         // The previous destination is gone as well: a commit without a new one
         // must fail instead of writing into the old directory.
         host.open_write("next.bin", None).unwrap();
-        host.close_write().unwrap();
+        let staged = host.close_write().unwrap();
         assert!(
             host.commit().is_err(),
             "a stale destination must not be reused"
         );
+        assert!(staged.exists());
         host.discard_staged();
+        assert!(!staged.exists());
         let _ = fs::remove_dir_all(&destination);
     }
 
-    /// The copy fallback used when staging is on another filesystem (a
-    /// session that opened its file before a destination was chosen) must
-    /// land the bytes, leave no partial sibling behind, and clean up staging.
+    #[test]
+    fn staging_remains_tracked_after_a_failed_move() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = AppTransferHost::new(None, 1024);
+        host.set_destination(directory.path()).unwrap();
+        host.open_write("report.bin", None).unwrap();
+        host.write_chunk(0, b"downloaded payload").unwrap();
+        let staged = host.close_write().unwrap();
+
+        let moved = directory.path().join("moved.part");
+        fs::rename(&staged, &moved).unwrap();
+        assert_eq!(host.commit().unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::rename(moved, &staged).unwrap();
+        host.discard_staged();
+        assert!(!staged.exists());
+    }
+
     #[test]
     fn cross_device_commit_copies_into_place() {
         let root = std::env::temp_dir().join("zedterm-transfer-test-cross-device");
@@ -636,10 +611,12 @@ mod tests {
         fs::write(&staged, b"downloaded payload").unwrap();
 
         let target = destination.join("report.bin");
-        copy_into_place(&staged, &target).unwrap();
+        assert_eq!(
+            copy_into_place(&staged, &destination, "report.bin").unwrap(),
+            target
+        );
 
         assert_eq!(fs::read(&target).unwrap(), b"downloaded payload");
-        assert!(!staged.exists(), "staging must be cleaned up");
         let leftovers: Vec<_> = fs::read_dir(&destination)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

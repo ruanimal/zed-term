@@ -5331,7 +5331,9 @@ mod tests {
         fn commit(&self) -> std::io::Result<PathBuf> {
             Err(std::io::Error::other("noop"))
         }
-        fn set_destination(&self, _destination: &std::path::Path) {}
+        fn set_destination(&self, _directory: &std::path::Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("noop"))
+        }
         fn request_upload_paths(&self) -> Option<Vec<PathBuf>> {
             None
         }

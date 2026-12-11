@@ -5,7 +5,7 @@
 //! The session-level tests in `transfer_zmodem.rs` skip the tap and answer the
 //! host by hand; this file is what proves the wiring the app actually uses —
 //! detector → hold/divert → driver → session → staging — against `rz` and `sz`
-//! themselves. Real binaries are required, so both tests are enabled by
+//! themselves. Real binaries are required, so the tests are enabled by
 //! pointing `ZEDTERM_RZ_BIN`/`ZEDTERM_SZ_BIN` at built lrzsz (`rz` and `sz`
 //! are `lrz`/`lsz` symlinks in its source tree).
 
@@ -216,6 +216,37 @@ fn run_transfer(terminal: &PseudoTerminal, dialogs: Dialogs) -> Result<Vec<PathB
             Err(error) => panic!("tap read failed: {error}"),
         }
     }
+}
+
+#[test]
+fn download_through_the_real_tap_rejects_a_missing_directory() {
+    let Ok(sz) = std::env::var("ZEDTERM_SZ_BIN") else {
+        return;
+    };
+    let workdir = tempfile::tempdir().unwrap();
+    let source = workdir.path().join("source.txt");
+    let destination = workdir.path().join("missing");
+    std::fs::write(&source, b"download contents").unwrap();
+    let mut command = Command::new(&sz);
+    command.arg(&source).current_dir(workdir.path());
+    let mut terminal = PseudoTerminal::spawn(&mut command);
+
+    let outcome = run_transfer(
+        &terminal,
+        Dialogs {
+            upload_paths: None,
+            download_dir: Some(destination.clone()),
+        },
+    );
+    if terminal.child.try_wait().unwrap().is_none() {
+        terminal.child.kill().unwrap();
+        terminal.child.wait().unwrap();
+    }
+
+    let reason = outcome.expect_err("a missing download directory must fail");
+    assert!(reason.starts_with("cannot use download directory"));
+    assert!(reason.contains(destination.to_str().unwrap()));
+    assert!(!destination.exists());
 }
 
 #[test]

@@ -186,7 +186,7 @@ impl HostAnswers<'_> {
                     .download_dir
                     .clone()
                     .expect("the test must provide a download directory");
-                self.host.set_destination(&destination);
+                self.host.set_destination(&destination).unwrap();
                 session.submit(HostEvent::DownloadDir(Some(destination)))
             }
             _ => return None,
@@ -491,7 +491,7 @@ fn download_from_a_sending_peer() {
     std::fs::write(&source, &contents).unwrap();
 
     let host = AppTransferHost::new(None, u64::MAX);
-    host.set_destination(&destination);
+    host.set_destination(&destination).unwrap();
     let mut peer = SendingPeer::new(std::slice::from_ref(&source));
     let mut stripper = TriggerStripper::new();
     let answers = HostAnswers {
@@ -531,7 +531,7 @@ fn download_of_a_multi_file_batch() {
     std::fs::write(&second, &second_contents).unwrap();
 
     let host = AppTransferHost::new(None, u64::MAX);
-    host.set_destination(&destination);
+    host.set_destination(&destination).unwrap();
     let mut peer = SendingPeer::new(&[first, empty, second]);
     let mut stripper = TriggerStripper::new();
     let answers = HostAnswers {
@@ -975,7 +975,7 @@ fn download_interop_with_real_sz() {
     std::fs::write(&empty, b"").unwrap();
 
     let host = AppTransferHost::new(None, u64::MAX);
-    host.set_destination(&destination);
+    host.set_destination(&destination).unwrap();
     let answers = HostAnswers {
         host: &host,
         upload_paths: Vec::new(),

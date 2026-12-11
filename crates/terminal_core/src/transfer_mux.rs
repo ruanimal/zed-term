@@ -975,10 +975,24 @@ fn handle_driver_msg(
             }
         }
         DriverMsg::DownloadDir(dir) => {
-            if let Some(destination) = &dir {
-                host.set_destination(destination);
-            }
-            if let Some(driver) = slot.as_mut() {
+            if let Some(driver) = slot
+                .as_mut()
+                .filter(|driver| driver.picker_deadline.is_some())
+            {
+                if let Some(directory) = &dir
+                    && let Err(error) = host.set_destination(directory)
+                {
+                    fail_session(
+                        slot,
+                        shared,
+                        host,
+                        format!(
+                            "cannot use download directory {}: {error}",
+                            directory.display()
+                        ),
+                    );
+                    return;
+                }
                 driver.picker_deadline = None;
                 let actions = driver.session.submit(HostEvent::DownloadDir(dir));
                 run_actions(actions, slot, shared, host, policy);
@@ -1456,7 +1470,9 @@ mod tests {
         fn open_write(&self, _remote_name: &str, _size: Option<u64>) -> io::Result<String> {
             Err(io::Error::other("noop"))
         }
-        fn set_destination(&self, _destination: &std::path::Path) {}
+        fn set_destination(&self, _directory: &std::path::Path) -> io::Result<()> {
+            Ok(())
+        }
         fn write_chunk(&self, _offset: u64, _data: &[u8]) -> io::Result<()> {
             Err(io::Error::other("noop"))
         }
@@ -2179,7 +2195,9 @@ mod tests {
         fn commit(&self) -> io::Result<PathBuf> {
             Ok(PathBuf::from("/tmp/big.bin"))
         }
-        fn set_destination(&self, _destination: &std::path::Path) {}
+        fn set_destination(&self, _directory: &std::path::Path) -> io::Result<()> {
+            Ok(())
+        }
         fn request_upload_paths(&self) -> Option<Vec<PathBuf>> {
             None
         }

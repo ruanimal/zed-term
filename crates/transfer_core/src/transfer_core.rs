@@ -249,13 +249,11 @@ pub trait TransferHost: Send + Sync + 'static {
     fn write_chunk(&self, offset: u64, data: &[u8]) -> io::Result<()>;
     /// Close the current staging file, returning its path.
     fn close_write(&self) -> io::Result<PathBuf>;
-    /// Record the destination the user confirmed for the current download.
-    /// Depending on the platform dialog this is either a directory or a full
-    /// file path; `commit` interprets it.
-    fn set_destination(&self, destination: &Path);
-    /// Move the last staged file into the user-confirmed destination,
-    /// resolving conflicts (overwrite confirmation or alternate name) as the
-    /// app sees fit. Returns the final path.
+    /// Validate and record the directory the user confirmed for the current
+    /// download before accepting the transfer.
+    fn set_destination(&self, directory: &Path) -> io::Result<()>;
+    /// Move the last closed staging file into the user-confirmed directory
+    /// and return its final path.
     fn commit(&self) -> io::Result<PathBuf>;
     /// Ask the user which file(s) to upload. Notification only: the app hosts
     /// drive the dialog from the UI event the runtime emits and return `None`;

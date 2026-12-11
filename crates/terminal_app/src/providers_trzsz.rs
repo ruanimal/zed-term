@@ -1,7 +1,9 @@
 //! Adapter between trzsz-rs and the terminal transfer runtime.
 
+use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -568,6 +570,7 @@ impl io::Write for ProtocolWriter {
 struct HostFileWriter {
     events: mpsc::Sender<WorkerEvent>,
     cancelled: Arc<AtomicBool>,
+    verified: Rc<Cell<bool>>,
     offset: u64,
     size: u64,
 }
@@ -628,13 +631,26 @@ impl FileWriter for HostFileWriter {
     }
 
     fn close(&mut self) -> io::Result<()> {
+        let verified = self.verified.replace(false);
         let (reply, response) = mpsc::sync_channel(1);
         self.events
             .send(WorkerEvent::CloseFile { reply })
             .map_err(|error| io::Error::other(format!("transfer host stopped: {error}")))?;
         await_reply(response, &self.cancelled)
-            .map(|_| ())
-            .map_err(io::Error::other)
+            .map_err(|error| io::Error::other(format!("close staged download failed: {error}")))?;
+
+        // trzsz-rs also closes writers after a protocol error. Only its
+        // completion callback tells us the checksum was verified.
+        if verified {
+            let (reply, response) = mpsc::sync_channel(1);
+            self.events
+                .send(WorkerEvent::CommitFile { reply })
+                .map_err(|error| io::Error::other(format!("transfer host stopped: {error}")))?;
+            await_reply(response, &self.cancelled).map_err(|error| {
+                io::Error::other(format!("commit downloaded file failed: {error}"))
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -753,36 +769,29 @@ fn download_files(
             "Directory downloads are not supported by this terminal",
         ));
     }
-    let buffer_stopped = transfer.buffer.stop_handle();
-    let mut progress =
-        TransferProgress::new_download(events.clone(), cancelled.clone(), buffer_stopped);
+    let verified = Rc::new(Cell::new(false));
+    let mut progress = TransferProgress::new(events.clone());
+    progress.verified = Some(verified.clone());
     let mut callback = Some(&mut progress as &mut dyn ProgressCallback);
-    let receive_result =
-        transfer.recv_files_with_writer(Path::new("."), &mut callback, |remote_name| {
-            let (reply, response) = mpsc::sync_channel(1);
-            events
-                .send(WorkerEvent::OpenWrite {
-                    remote_name: remote_name.to_string(),
-                    reply,
-                })
-                .map_err(|error| comm::simple_trzsz_error("Transfer host stopped", error))?;
-            let local_name = await_reply(response, &cancelled)
-                .map_err(|error| comm::simple_trzsz_error("Open staged download failed", error))?;
-            let writer: Box<dyn FileWriter> = Box::new(HostFileWriter {
-                events: events.clone(),
-                cancelled: cancelled.clone(),
-                offset: 0,
-                size: 0,
-            });
-            Ok((Some(writer), local_name))
+    transfer.recv_files_with_writer(Path::new("."), &mut callback, |remote_name| {
+        let (reply, response) = mpsc::sync_channel(1);
+        events
+            .send(WorkerEvent::OpenWrite {
+                remote_name: remote_name.to_string(),
+                reply,
+            })
+            .map_err(|error| comm::simple_trzsz_error("Transfer host stopped", error))?;
+        let local_name = await_reply(response, &cancelled)
+            .map_err(|error| comm::simple_trzsz_error("Open staged download failed", error))?;
+        let writer: Box<dyn FileWriter> = Box::new(HostFileWriter {
+            events: events.clone(),
+            cancelled: cancelled.clone(),
+            verified: verified.clone(),
+            offset: 0,
+            size: 0,
         });
-    if let Some(error) = progress.commit_error.take() {
-        return Err(comm::simple_trzsz_error(
-            "Commit downloaded file failed",
-            error,
-        ));
-    }
-    receive_result?;
+        Ok((Some(writer), local_name))
+    })?;
     transfer.client_exit("done")
 }
 
@@ -794,36 +803,11 @@ struct TransferProgress {
     bytes_total: Option<u64>,
     last_reported: u64,
     last_reported_at: Instant,
-    download: bool,
-    cancelled: Arc<AtomicBool>,
-    buffer_stopped: Arc<AtomicBool>,
-    commit_error: Option<String>,
+    verified: Option<Rc<Cell<bool>>>,
 }
 
 impl TransferProgress {
     fn new(events: mpsc::Sender<WorkerEvent>) -> Self {
-        Self::with_download_commit(
-            events,
-            false,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        )
-    }
-
-    fn new_download(
-        events: mpsc::Sender<WorkerEvent>,
-        cancelled: Arc<AtomicBool>,
-        buffer_stopped: Arc<AtomicBool>,
-    ) -> Self {
-        Self::with_download_commit(events, true, cancelled, buffer_stopped)
-    }
-
-    fn with_download_commit(
-        events: mpsc::Sender<WorkerEvent>,
-        download: bool,
-        cancelled: Arc<AtomicBool>,
-        buffer_stopped: Arc<AtomicBool>,
-    ) -> Self {
         Self {
             events,
             file_index: 0,
@@ -832,10 +816,7 @@ impl TransferProgress {
             bytes_total: None,
             last_reported: 0,
             last_reported_at: Instant::now(),
-            download,
-            cancelled,
-            buffer_stopped,
-            commit_error: None,
+            verified: None,
         }
     }
 
@@ -854,23 +835,6 @@ impl TransferProgress {
         self.last_reported = self.bytes_done;
         self.last_reported_at = Instant::now();
         self.report();
-    }
-
-    fn commit_download(&mut self) {
-        if !self.download {
-            return;
-        }
-        let result = (|| {
-            let (reply, response) = mpsc::sync_channel(1);
-            self.events
-                .send(WorkerEvent::CommitFile { reply })
-                .map_err(|error| format!("transfer host stopped: {error}"))?;
-            await_reply(response, &self.cancelled)
-        })();
-        if let Err(error) = result {
-            self.commit_error = Some(error);
-            self.buffer_stopped.store(true, Ordering::SeqCst);
-        }
     }
 }
 
@@ -908,7 +872,9 @@ impl ProgressCallback for TransferProgress {
 
     fn on_done(&mut self) {
         self.report_progress();
-        self.commit_download();
+        if let Some(verified) = self.verified.as_ref() {
+            verified.set(true);
+        }
         self.file_index = self.file_index.saturating_add(1);
     }
 

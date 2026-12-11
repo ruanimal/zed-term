@@ -50,7 +50,7 @@ tempfile.workspace = true
 terminal_core = { path = "../terminal_core" }
 transfer_core.workspace = true
 theme.workspace = true
-trzsz-rs = { package = "trzsz-rs", git = "https://github.com/ruanimal/trzsz-rs", rev = "e2147abf83482a2e0451411a436f186ed454e98b", default-features = false }
+trzsz-rs = { package = "trzsz-rs", git = "https://github.com/ruanimal/trzsz-rs", rev = "c267b8e3cee8bdd6060a7aa5a3a11c90f46a8da4", default-features = false }
 theme_settings.workspace = true
 ui.workspace = true
 url.workspace = true
