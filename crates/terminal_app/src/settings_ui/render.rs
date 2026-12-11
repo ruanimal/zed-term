@@ -1674,8 +1674,7 @@ impl SettingsPage {
     /// bar (as in the terminal window). Window controls are injected as
     /// TabBar start/end children on client-side decorations; on server-side
     /// decorations the traffic lights are system-drawn and a left padding
-    /// reserves space for them. Save/Discard buttons sit in the TabBar's
-    /// end area.
+    /// reserves space for them.
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let titlebar_height = window_chrome::TITLE_BAR_HEIGHT;
         let has_unsaved_changes = !self.dirty_settings.is_empty();
@@ -1702,8 +1701,19 @@ impl SettingsPage {
         let (left_controls, right_controls) =
             window_chrome::render_window_controls(window, cx, close_window);
 
-        let save_discard = h_flex()
+        let open_settings_label = language::text(cx, "open-settings-file");
+        let settings_actions = h_flex()
             .gap_2()
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        IconButton::new("open-settings-file", IconName::FileCode)
+                            .aria_label(open_settings_label.clone())
+                            .tooltip(Tooltip::text(open_settings_label))
+                            .on_click(|_, window, cx| Self::open_settings_file(window, cx)),
+                    ),
+            )
             .child(self.title_bar_action_button(
                 "discard-settings",
                 language::text(cx, "discard").to_string(),
@@ -1729,7 +1739,7 @@ impl SettingsPage {
             .child(self.render_settings_tab(SettingsTab::Keymap, cx))
             .child(self.render_settings_tab(SettingsTab::Themes, cx))
             .child(self.render_settings_tab(SettingsTab::About, cx))
-            .end_child(save_discard);
+            .end_child(settings_actions);
 
         let tab_bar = tab_bar
             .start_children(left_controls)

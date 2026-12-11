@@ -1,6 +1,7 @@
 //! Settings page for the standalone terminal application.
 
 use std::{
+    io::{ErrorKind, Write as _},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,7 +26,7 @@ use ui::prelude::*;
 use ui::utils::TRAFFIC_LIGHT_PADDING;
 use ui::{
     ButtonLink, Color, ContextMenu, Divider, DividerColor, DropdownMenu, Icon, IconButton,
-    IconName, IconSize, Label, LabelSize, Switch, TabBar, ToggleState,
+    IconName, IconSize, Label, LabelSize, Switch, TabBar, ToggleState, Tooltip,
 };
 use util::{ResultExt, shell::Shell as TerminalShell};
 
@@ -314,6 +315,32 @@ pub fn open_settings_window(cx: &mut App) {
         view
     })
     .log_err();
+}
+
+fn ensure_settings_file(path: &Path) -> anyhow::Result<()> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => return Ok(()),
+        Ok(_) => anyhow::bail!("{} is not a regular file", path.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let directory = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
+    std::fs::create_dir_all(directory)?;
+    let mut temporary_file = tempfile::NamedTempFile::new_in(directory)?;
+    temporary_file.write_all(b"{}\n")?;
+    match temporary_file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.error.kind() == ErrorKind::AlreadyExists
+                && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.error.into()),
+    }
 }
 
 fn settings_page_draft(cx: &App) -> SettingsPageDraft {
@@ -1647,6 +1674,32 @@ impl SettingsPage {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn open_settings_file(window: &mut Window, cx: &mut App) {
+        let path = paths::settings_file();
+        let prepare = cx.background_spawn(async move { ensure_settings_file(path) });
+        window
+            .spawn(cx, async move |cx| {
+                match prepare.await {
+                    Ok(()) => cx.update(|_, cx| cx.open_with_system(path))?,
+                    Err(error) => {
+                        let detail = format!("{}\n{error}", path.display());
+                        let prompt = cx.update(|window, cx| {
+                            window.prompt(
+                                PromptLevel::Critical,
+                                &language::text(cx, "could-not-open-settings-file"),
+                                Some(&detail),
+                                &[language::text(cx, "close").as_ref()],
+                                cx,
+                            )
+                        })?;
+                        prompt.await?;
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
